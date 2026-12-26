@@ -32,6 +32,30 @@ def _lightning_call(token, method, path, body=None):
     return json.loads(raw) if raw else {}
 
 
+def _api_error_detail(e, secrets=()):
+    """Extract status + API message from an HTTPError, never echoing secrets."""
+    detail = {"http_status": e.code}
+    try:
+        raw = e.read().decode(errors="replace")[:2000]
+    except Exception:
+        raw = ""
+    for s in secrets:
+        if s:
+            raw = raw.replace(s, "[redacted]")
+    msg = ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            msg = str(parsed.get("message") or parsed.get("error")
+                      or parsed.get("detail") or "")
+            if parsed.get("code") is not None:
+                detail["api_code"] = parsed.get("code")
+    except Exception:
+        pass
+    detail["api_message"] = (msg or raw)[:300]
+    return detail
+
+
 def lightning_ensure(check_only=False):
     key = os.environ.get("LIGHTNING_API_KEY", "").strip()
     if not key:
@@ -48,20 +72,29 @@ def lightning_ensure(check_only=False):
         with urllib.request.urlopen(req, timeout=30) as r:
             token = json.loads(r.read().decode()).get("access_token", "")
     except urllib.error.HTTPError as e:
-        return 502, {"ok": False, "error": f"lightning token http {e.code}"}
+        return 502, {"ok": False, "step": "token",
+                     "error": f"lightning token http {e.code}",
+                     **_api_error_detail(e, secrets=(key,))}
     if not token:
-        return 502, {"ok": False, "error": "lightning token missing"}
+        return 502, {"ok": False, "step": "token",
+                     "error": "lightning token missing"}
+    step = "memberships"
     try:
         memberships = _lightning_call(
             token, "GET", "/v1/memberships?filter_by_user_id=true")
         project_id = None
+        teamspace_role = None
         for m in memberships.get("memberships", []):
             if LIGHTNING_TEAMSPACE in (m.get("name"), m.get("display_name"),
                                        m.get("displayName")):
                 project_id = m.get("project_id") or m.get("projectId")
+                teamspace_role = (m.get("role") or m.get("teamspace_role")
+                                  or m.get("teamspaceRole"))
                 break
         if not project_id:
-            return 502, {"ok": False, "error": "teamspace not found"}
+            return 502, {"ok": False, "step": step,
+                         "error": "teamspace not found"}
+        step = "list_studio"
         q = urllib.parse.urlencode({"name": LIGHTNING_STUDIO})
         listing = _lightning_call(
             token, "GET", f"/v1/projects/{project_id}/cloudspaces?{q}")
@@ -71,13 +104,17 @@ def lightning_ensure(check_only=False):
                 studio = s
                 break
         if not studio:
-            return 502, {"ok": False, "error": "studio not found"}
+            return 502, {"ok": False, "step": step,
+                         "error": "studio not found"}
         phase = (_dig(studio, "code_status", "in_use", "phase")
                  or _dig(studio, "codeStatus", "inUse", "phase") or "")
         machine = (_dig(studio, "code_status", "in_use", "compute_config", "name")
                    or _dig(studio, "codeStatus", "inUse", "computeConfig", "name"))
         result = {"ok": True, "studio": LIGHTNING_STUDIO,
-                  "phase": phase or "UNKNOWN", "machine": machine}
+                  "phase": phase or "UNKNOWN", "machine": machine,
+                  "teamspace_role": teamspace_role,
+                  "has_code_status": bool(studio.get("code_status")
+                                          or studio.get("codeStatus"))}
         if phase in ("CLOUD_SPACE_INSTANCE_STATE_RUNNING",
                      "CLOUD_SPACE_INSTANCE_STATE_PENDING",
                      "CLOUD_SPACE_INSTANCE_STATE_IMAGE_BUILDING",
@@ -89,6 +126,7 @@ def lightning_ensure(check_only=False):
             result["action"] = "check-only"
             return 200, result
         # Stopped / failed / unknown-empty: start on the free CPU machine only.
+        step = "start_studio"
         _lightning_call(
             token, "POST",
             f"/v1/projects/{project_id}/cloudspaces/{studio['id']}/start",
@@ -97,9 +135,11 @@ def lightning_ensure(check_only=False):
         result["machine"] = LIGHTNING_MACHINE
         return 200, result
     except urllib.error.HTTPError as e:
-        return 502, {"ok": False, "error": f"lightning api http {e.code}"}
+        return 502, {"ok": False, "step": step,
+                     "error": f"lightning api http {e.code}",
+                     **_api_error_detail(e, secrets=(key, token))}
     except Exception as e:
-        return 502, {"ok": False, "error": str(e)[:200]}
+        return 502, {"ok": False, "step": step, "error": str(e)[:200]}
 
 B2_BUCKET = "hiromu-muse-backup"
 
