@@ -60,24 +60,28 @@ def lightning_ensure(check_only=False):
     key = os.environ.get("LIGHTNING_API_KEY", "").strip()
     if not key:
         return 503, {"ok": False, "error": "LIGHTNING_API_KEY not set"}
-    # Service-account key exchange: key goes in the form body (SDK behaviour).
-    form = urllib.parse.urlencode(
-        {"grant_type": "client_credentials", "client_secret": key}).encode()
-    req = urllib.request.Request(
-        LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded",
-                 "Accept": "application/json",
-                 "User-Agent": "hiromu-render-api/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            token = json.loads(r.read().decode()).get("access_token", "")
-    except urllib.error.HTTPError as e:
-        return 502, {"ok": False, "step": "token",
-                     "error": f"lightning token http {e.code}",
-                     **_api_error_detail(e, secrets=(key,))}
-    if not token:
-        return 502, {"ok": False, "step": "token",
-                     "error": "lightning token missing"}
+    if key.startswith("lit_sa_"):
+        # Service-account key: exchange for an access token (SDK behaviour).
+        form = urllib.parse.urlencode(
+            {"grant_type": "client_credentials", "client_secret": key}).encode()
+        req = urllib.request.Request(
+            LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/json",
+                     "User-Agent": "hiromu-render-api/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                token = json.loads(r.read().decode()).get("access_token", "")
+        except urllib.error.HTTPError as e:
+            return 502, {"ok": False, "step": "token",
+                         "error": f"lightning token http {e.code}",
+                         **_api_error_detail(e, secrets=(key,))}
+        if not token:
+            return 502, {"ok": False, "step": "token",
+                         "error": "lightning token missing"}
+    else:
+        # User API key: sent directly as the Bearer token (official docs).
+        token = key
     step = "memberships"
     try:
         memberships = _lightning_call(
