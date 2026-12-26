@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: hiromu-render-api
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: ""
+    startCommand: python app.py
+    healthCheckPath: /health
