@@ -17,11 +17,11 @@ def _dig(d, *keys):
     return d
 
 
-def _lightning_call(token, method, path, body=None):
+def _lightning_call(auth, method, path, body=None):
     req = urllib.request.Request(
         LIGHTNING_BASE + path,
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {token}",
+        headers={"Authorization": auth,
                  "Accept": "application/json",
                  "Content-Type": "application/json",
                  "User-Agent": "hiromu-render-api/1.0"},
@@ -79,13 +79,21 @@ def lightning_ensure(check_only=False):
         if not token:
             return 502, {"ok": False, "step": "token",
                          "error": "lightning token missing"}
+        auth = f"Bearer {token}"
     else:
-        # User API key: sent directly as the Bearer token (official docs).
+        # User API key: platform API uses Basic auth user_id:api_key
+        # (LIGHTNING_USER_ID + LIGHTNING_API_KEY). Bearer alone 401s.
+        user_id = os.environ.get("LIGHTNING_USER_ID", "").strip()
+        if user_id:
+            basic = base64.b64encode(f"{user_id}:{key}".encode()).decode()
+            auth = f"Basic {basic}"
+        else:
+            auth = f"Bearer {key}"
         token = key
     step = "memberships"
     try:
         memberships = _lightning_call(
-            token, "GET", "/v1/memberships?filter_by_user_id=true")
+            auth, "GET", "/v1/memberships?filter_by_user_id=true")
         project_id = None
         teamspace_role = None
         for m in memberships.get("memberships", []):
@@ -101,7 +109,7 @@ def lightning_ensure(check_only=False):
         step = "list_studio"
         q = urllib.parse.urlencode({"name": LIGHTNING_STUDIO})
         listing = _lightning_call(
-            token, "GET", f"/v1/projects/{project_id}/cloudspaces?{q}")
+            auth, "GET", f"/v1/projects/{project_id}/cloudspaces?{q}")
         studio = None
         for s in listing.get("cloudspaces", []):
             if s.get("name") == LIGHTNING_STUDIO:
@@ -132,7 +140,7 @@ def lightning_ensure(check_only=False):
         # Stopped / failed / unknown-empty: start on the free CPU machine only.
         step = "start_studio"
         _lightning_call(
-            token, "POST",
+            auth, "POST",
             f"/v1/projects/{project_id}/cloudspaces/{studio['id']}/start",
             body={"compute_config": {"name": LIGHTNING_MACHINE, "spot": False}})
         result["action"] = "started"
