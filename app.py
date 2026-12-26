@@ -1,7 +1,105 @@
-import json, os, time, urllib.request, urllib.error
+import json, os, time, urllib.parse, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 START = time.time()
+
+LIGHTNING_BASE = "https://platform.lightning.ai"
+LIGHTNING_TEAMSPACE = "default-project"
+LIGHTNING_STUDIO = "hiromu-studio"
+LIGHTNING_MACHINE = "cpu-4"  # free CPU machine; never GPU/paid
+
+
+def _dig(d, *keys):
+    for k in keys:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d
+
+
+def _lightning_call(token, method, path, body=None):
+    req = urllib.request.Request(
+        LIGHTNING_BASE + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {token}",
+                 "Accept": "application/json",
+                 "Content-Type": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"},
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read().decode()
+    return json.loads(raw) if raw else {}
+
+
+def lightning_ensure(check_only=False):
+    key = os.environ.get("LIGHTNING_API_KEY", "").strip()
+    if not key:
+        return 503, {"ok": False, "error": "LIGHTNING_API_KEY not set"}
+    # Service-account key exchange: key goes in the form body (SDK behaviour).
+    form = urllib.parse.urlencode(
+        {"grant_type": "client_credentials", "client_secret": key}).encode()
+    req = urllib.request.Request(
+        LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            token = json.loads(r.read().decode()).get("access_token", "")
+    except urllib.error.HTTPError as e:
+        return 502, {"ok": False, "error": f"lightning token http {e.code}"}
+    if not token:
+        return 502, {"ok": False, "error": "lightning token missing"}
+    try:
+        memberships = _lightning_call(
+            token, "GET", "/v1/memberships?filter_by_user_id=true")
+        project_id = None
+        for m in memberships.get("memberships", []):
+            if LIGHTNING_TEAMSPACE in (m.get("name"), m.get("display_name"),
+                                       m.get("displayName")):
+                project_id = m.get("project_id") or m.get("projectId")
+                break
+        if not project_id:
+            return 502, {"ok": False, "error": "teamspace not found"}
+        q = urllib.parse.urlencode({"name": LIGHTNING_STUDIO})
+        listing = _lightning_call(
+            token, "GET", f"/v1/projects/{project_id}/cloudspaces?{q}")
+        studio = None
+        for s in listing.get("cloudspaces", []):
+            if s.get("name") == LIGHTNING_STUDIO:
+                studio = s
+                break
+        if not studio:
+            return 502, {"ok": False, "error": "studio not found"}
+        phase = (_dig(studio, "code_status", "in_use", "phase")
+                 or _dig(studio, "codeStatus", "inUse", "phase") or "")
+        machine = (_dig(studio, "code_status", "in_use", "compute_config", "name")
+                   or _dig(studio, "codeStatus", "inUse", "computeConfig", "name"))
+        result = {"ok": True, "studio": LIGHTNING_STUDIO,
+                  "phase": phase or "UNKNOWN", "machine": machine}
+        if phase in ("CLOUD_SPACE_INSTANCE_STATE_RUNNING",
+                     "CLOUD_SPACE_INSTANCE_STATE_PENDING",
+                     "CLOUD_SPACE_INSTANCE_STATE_IMAGE_BUILDING",
+                     "CLOUD_SPACE_INSTANCE_STATE_UNSPECIFIED",
+                     "CLOUD_SPACE_INSTANCE_STATE_STOPPING"):
+            result["action"] = "none"
+            return 200, result
+        if check_only:
+            result["action"] = "check-only"
+            return 200, result
+        # Stopped / failed / unknown-empty: start on the free CPU machine only.
+        _lightning_call(
+            token, "POST",
+            f"/v1/projects/{project_id}/cloudspaces/{studio['id']}/start",
+            body={"compute_config": {"name": LIGHTNING_MACHINE, "spot": False}})
+        result["action"] = "started"
+        result["machine"] = LIGHTNING_MACHINE
+        return 200, result
+    except urllib.error.HTTPError as e:
+        return 502, {"ok": False, "error": f"lightning api http {e.code}"}
+    except Exception as e:
+        return 502, {"ok": False, "error": str(e)[:200]}
 
 def btc_price():
     req = urllib.request.Request(
@@ -70,6 +168,10 @@ class H(BaseHTTPRequestHandler):
                 return self._json(502, {"ok": False, "error": f"gemini http {e.code}"})
             except Exception as e:
                 return self._json(502, {"ok": False, "error": str(e)})
+        if self.path == "/lightning/ensure":
+            code, body = lightning_ensure(
+                check_only=bool(payload.get("check_only")))
+            return self._json(code, body)
         return self._json(404, {"ok": False, "error": "not found"})
 
     def _json(self, code, body):
