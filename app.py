@@ -1,4 +1,4 @@
-import json, os, time, urllib.parse, urllib.request, urllib.error
+import base64, hashlib, json, os, time, urllib.parse, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 START = time.time()
@@ -101,6 +101,80 @@ def lightning_ensure(check_only=False):
     except Exception as e:
         return 502, {"ok": False, "error": str(e)[:200]}
 
+B2_BUCKET = "hiromu-muse-backup"
+
+
+def _b2_call(url, token, body):
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": token,
+                 "Content-Type": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def b2_test():
+    key_id = os.environ.get("B2_KEY_ID", "").strip()
+    app_key = os.environ.get("B2_APP_KEY", "").strip()
+    if not key_id or not app_key:
+        return 503, {"ok": False, "configured": False,
+                     "error": "B2_KEY_ID/B2_APP_KEY not set"}
+    basic = base64.b64encode(f"{key_id}:{app_key}".encode()).decode()
+    req = urllib.request.Request(
+        "https://api.backblazeb2.com/b2api/v3/b2_authorize_account",
+        headers={"Authorization": f"Basic {basic}",
+                 "Accept": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            auth = json.loads(r.read().decode())
+        storage = _dig(auth, "apiInfo", "storageApi") or {}
+        api_url = storage.get("apiUrl") or auth.get("apiUrl")
+        token = auth.get("authorizationToken", "")
+        account_id = auth.get("accountId", "")
+        if not api_url or not token:
+            return 502, {"ok": False, "configured": True,
+                         "error": "b2 authorize incomplete"}
+        bucket_id = None
+        for b in (storage.get("allowed") or {}).get("buckets") or []:
+            if b.get("name") == B2_BUCKET:
+                bucket_id = b.get("id")
+                break
+        if not bucket_id:
+            listing = _b2_call(
+                f"{api_url}/b2api/v3/b2_list_buckets", token,
+                {"accountId": account_id, "bucketName": B2_BUCKET})
+            for b in listing.get("buckets", []):
+                if b.get("bucketName") == B2_BUCKET:
+                    bucket_id = b.get("bucketId")
+                    break
+        if not bucket_id:
+            return 502, {"ok": False, "configured": True,
+                         "error": "bucket not found"}
+        up = _b2_call(f"{api_url}/b2api/v3/b2_get_upload_url", token,
+                      {"bucketId": bucket_id})
+        content = f"muse b2 test {int(time.time())}\n".encode()
+        req = urllib.request.Request(
+            up["uploadUrl"], data=content, method="POST",
+            headers={"Authorization": up["authorizationToken"],
+                     "X-Bz-File-Name": "muse-test.txt",
+                     "Content-Type": "text/plain",
+                     "X-Bz-Content-Sha1": hashlib.sha1(content).hexdigest(),
+                     "User-Agent": "hiromu-render-api/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            f = json.loads(r.read().decode())
+        return 200, {"ok": True, "configured": True, "bucket": B2_BUCKET,
+                     "fileName": f.get("fileName"), "fileId": f.get("fileId"),
+                     "contentLength": f.get("contentLength")}
+    except urllib.error.HTTPError as e:
+        return 502, {"ok": False, "configured": True,
+                     "error": f"b2 http {e.code}"}
+    except Exception as e:
+        return 502, {"ok": False, "configured": True,
+                     "error": str(e)[:200]}
+
+
 def btc_price():
     req = urllib.request.Request(
         "https://api.exchange.coinbase.com/products/BTC-USD/ticker",
@@ -168,6 +242,9 @@ class H(BaseHTTPRequestHandler):
                 return self._json(502, {"ok": False, "error": f"gemini http {e.code}"})
             except Exception as e:
                 return self._json(502, {"ok": False, "error": str(e)})
+        if self.path == "/b2/test":
+            code, body = b2_test()
+            return self._json(code, body)
         if self.path == "/lightning/ensure":
             code, body = lightning_ensure(
                 check_only=bool(payload.get("check_only")))
