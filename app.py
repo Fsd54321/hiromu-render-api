@@ -360,14 +360,15 @@ def lightning_ensure(check_only=False):
     # Personal CLI login (lightning login, PKCE): a refresh token for the
     # user themselves. This is the only credential that can start the
     # user's private Studio on their free balance; the SA key cannot.
-    refresh = os.environ.get("LIGHTNING_REFRESH_TOKEN", "").strip().strip(
-        chr(34) + chr(39)).strip()
-    stored_access = ""
-    diag["refresh_source"] = "env" if refresh else "none"
+    # B2 holds the latest rotated token; the env value goes stale after
+    # the first rotation, so prefer B2 and use env only as a seed.
+    refresh, stored_access = _load_lightning_token()
+    diag["refresh_source"] = "b2" if (refresh or stored_access) else "none"
     if not refresh:
-        refresh, stored_access = _load_lightning_token()
-        if refresh or stored_access:
-            diag["refresh_source"] = "b2"
+        refresh = os.environ.get("LIGHTNING_REFRESH_TOKEN", "").strip().strip(
+            chr(34) + chr(39)).strip()
+        if refresh:
+            diag["refresh_source"] = "env"
     diag["refresh_token_set"] = bool(refresh)
     diag["refresh_token_length"] = len(refresh)
     if stored_access and not refresh:
