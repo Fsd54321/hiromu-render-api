@@ -6,6 +6,7 @@ START = time.time()
 LIGHTNING_BASE = "https://platform.lightning.ai"
 LIGHTNING_TEAMSPACE = "default-project"
 LIGHTNING_STUDIO = "hiromu-studio"
+LIGHTNING_FALLBACK_STUDIO = "muse-studio"  # owned by the service account
 LIGHTNING_MACHINE = "cpu-4"  # free CPU machine; never GPU/paid
 
 
@@ -73,6 +74,106 @@ def _key_diag(key, user_id):
             "key_has_space": any(c.isspace() for c in key),
             "key_has_quote": bool(key) and key[0] in (chr(34), chr(39)),
             "user_id_category": cat(user_id), "user_id_length": len(user_id)}
+
+
+_RUNNING_PHASES = (
+    "CLOUD_SPACE_INSTANCE_STATE_RUNNING",
+    "CLOUD_SPACE_INSTANCE_STATE_PENDING",
+    "CLOUD_SPACE_INSTANCE_STATE_IMAGE_BUILDING",
+    "CLOUD_SPACE_INSTANCE_STATE_UNSPECIFIED",
+    "CLOUD_SPACE_INSTANCE_STATE_STOPPING",
+)
+
+
+def _studio_phase(studio):
+    return (_dig(studio, "code_status", "in_use", "phase")
+            or _dig(studio, "codeStatus", "inUse", "phase") or "")
+
+
+def _find_studio(auth, project_id, name):
+    q = urllib.parse.urlencode({"name": name})
+    listing = _lightning_call(
+        auth, "GET", f"/v1/projects/{project_id}/cloudspaces?{q}")
+    for s in listing.get("cloudspaces", []):
+        if s.get("name") == name:
+            return s
+    return None
+
+
+def _start_studio(auth, project_id, studio_id):
+    # Free CPU only; never GPU/paid.
+    return _lightning_call(
+        auth, "POST",
+        f"/v1/projects/{project_id}/cloudspaces/{studio_id}/start",
+        body={"compute_config": {"name": LIGHTNING_MACHINE, "spot": False}})
+
+
+def _ensure_sa_studio(auth, project_id, mode, diag, attempts, secrets):
+    """Fallback when the user's private Studio rejects the SA (403).
+
+    Use (or create) a Studio owned by the service account itself in the
+    same teamspace, then start it on the free cpu-4 machine.
+    Create payload mirrors lightning_sdk Studio.create:
+    POST /v1/projects/{project_id}/cloudspaces
+    {name, display_name, seed_files}.
+    """
+    name = LIGHTNING_FALLBACK_STUDIO
+    step = "list_fallback_studio"
+    try:
+        studio = _find_studio(auth, project_id, name)
+        attempts.append({"mode": mode, "step": step, "http_status": 200,
+                         "found": bool(studio)})
+        created = False
+        if not studio:
+            step = "create_fallback_studio"
+            resp = _lightning_call(
+                auth, "POST", f"/v1/projects/{project_id}/cloudspaces",
+                body={"name": name, "display_name": name,
+                      "seed_files": [{"path": "main.py",
+                                      "contents": "print('Hello, Lightning World!')\n"}]})
+            attempts.append({"mode": mode, "step": step, "http_status": 200})
+            created = True
+            studio = resp.get("cloudspace") or resp.get("cloud_space") or resp
+            if not studio.get("id"):
+                studio = _find_studio(auth, project_id, name) or {}
+        studio_id = studio.get("id")
+        if not studio_id:
+            return 502, {"ok": False, "step": step, "auth_mode": mode,
+                         "error": "fallback studio id missing",
+                         "fallback_studio": name,
+                         "diag": diag, "attempts": attempts}
+        phase = _studio_phase(studio)
+        result = {"ok": True, "studio": name, "fallback": True,
+                  "created": created, "phase": phase or "UNKNOWN",
+                  "machine": LIGHTNING_MACHINE, "auth_mode": mode,
+                  "diag": diag, "attempts": attempts}
+        if phase in _RUNNING_PHASES and not created:
+            result["action"] = "none"
+            return 200, result
+        step = "start_fallback_studio"
+        try:
+            _start_studio(auth, project_id, studio_id)
+            attempts.append({"mode": mode, "step": step, "http_status": 200})
+        except urllib.error.HTTPError as e:
+            attempts.append({"mode": mode, "step": step,
+                             "http_status": e.code})
+            # A freshly created Studio may already be starting; re-check
+            # phase before declaring failure.
+            again = _find_studio(auth, project_id, name) or {}
+            if _studio_phase(again) in _RUNNING_PHASES:
+                result["phase"] = _studio_phase(again)
+                result["action"] = "created" if created else "none"
+                return 200, result
+            raise
+        result["action"] = "created-started" if created else "started"
+        return 200, result
+    except urllib.error.HTTPError as e:
+        attempts.append({"mode": mode, "step": step, "http_status": e.code})
+        return 502, {"ok": False, "step": step, "auth_mode": mode,
+                     "error": f"lightning api http {e.code}",
+                     "fallback_studio": name,
+                     **_api_error_detail(e, secrets=secrets),
+                     "diag": diag, "attempts": attempts}
 
 
 def lightning_ensure(check_only=False):
@@ -182,10 +283,17 @@ def lightning_ensure(check_only=False):
                 result["action"] = "check-only"
                 return 200, result
             step = "start_studio"
-            _lightning_call(
-                auth, "POST",
-                f"/v1/projects/{project_id}/cloudspaces/{studio['id']}/start",
-                body={"compute_config": {"name": LIGHTNING_MACHINE, "spot": False}})
+            try:
+                _start_studio(auth, project_id, studio["id"])
+            except urllib.error.HTTPError as e:
+                attempts.append({"mode": mode, "step": step,
+                                 "http_status": e.code})
+                if e.code != 403:
+                    raise
+                # hiromu-studio is the user's private Studio; the service
+                # account cannot start it. Fall back to an SA-owned Studio.
+                return _ensure_sa_studio(auth, project_id, mode, diag,
+                                         attempts, secrets=(key, secret))
             result["action"] = "started"
             result["machine"] = LIGHTNING_MACHINE
             return 200, result
