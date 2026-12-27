@@ -1,4 +1,4 @@
-import base64, hashlib, json, os, time, urllib.parse, urllib.request, urllib.error
+import base64, hashlib, hmac, html, json, os, time, urllib.parse, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 START = time.time()
@@ -176,6 +176,172 @@ def _ensure_sa_studio(auth, project_id, mode, diag, attempts, secrets):
                      "diag": diag, "attempts": attempts}
 
 
+B2_BUCKET = "hiromu-muse-backup"
+LIGHTNING_TOKEN_FILE = "lightning-refresh.json"
+
+
+def _b2_call(url, token, body):
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": token,
+                 "Content-Type": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def _b2_authorize():
+    """Return (api_url, download_url, token, account_id, storage) or None."""
+    key_id = os.environ.get("B2_KEY_ID", "").strip()
+    app_key = os.environ.get("B2_APP_KEY", "").strip()
+    if not key_id or not app_key:
+        return None
+    basic = base64.b64encode(f"{key_id}:{app_key}".encode()).decode()
+    req = urllib.request.Request(
+        "https://api.backblazeb2.com/b2api/v3/b2_authorize_account",
+        headers={"Authorization": f"Basic {basic}",
+                 "Accept": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        auth = json.loads(r.read().decode())
+    storage = _dig(auth, "apiInfo", "storageApi") or {}
+    api_url = storage.get("apiUrl") or auth.get("apiUrl")
+    download_url = storage.get("downloadUrl") or auth.get("downloadUrl")
+    token = auth.get("authorizationToken", "")
+    if not api_url or not token:
+        return None
+    return api_url, download_url, token, auth.get("accountId", ""), storage
+
+
+def _b2_bucket_id(api_url, token, account_id, storage):
+    for b in (storage.get("allowed") or {}).get("buckets") or []:
+        if b.get("name") == B2_BUCKET:
+            return b.get("id")
+    listing = _b2_call(f"{api_url}/b2api/v3/b2_list_buckets", token,
+                       {"accountId": account_id, "bucketName": B2_BUCKET})
+    for b in listing.get("buckets", []):
+        if b.get("bucketName") == B2_BUCKET:
+            return b.get("bucketId")
+    return None
+
+
+def _b2_upload(name, content):
+    """Upload bytes to the private bucket. Returns True on success."""
+    ctx = _b2_authorize()
+    if not ctx:
+        return False
+    api_url, _dl, token, account_id, storage = ctx
+    bucket_id = _b2_bucket_id(api_url, token, account_id, storage)
+    if not bucket_id:
+        return False
+    up = _b2_call(f"{api_url}/b2api/v3/b2_get_upload_url", token,
+                  {"bucketId": bucket_id})
+    req = urllib.request.Request(
+        up["uploadUrl"], data=content, method="POST",
+        headers={"Authorization": up["authorizationToken"],
+                 "X-Bz-File-Name": urllib.parse.quote(name),
+                 "Content-Type": "application/json",
+                 "X-Bz-Content-Sha1": hashlib.sha1(content).hexdigest(),
+                 "User-Agent": "hiromu-render-api/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        json.loads(r.read().decode())
+    return True
+
+
+def _b2_download(name):
+    """Download bytes from the private bucket, or None if absent."""
+    ctx = _b2_authorize()
+    if not ctx:
+        return None
+    _api, download_url, token, _acct, _storage = ctx
+    if not download_url:
+        return None
+    url = (f"{download_url}/file/{B2_BUCKET}/"
+           f"{urllib.parse.quote(name)}")
+    req = urllib.request.Request(
+        url, headers={"Authorization": token,
+                      "User-Agent": "hiromu-render-api/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def _save_lightning_token(refresh_token, access_token=""):
+    payload = {"saved_at": int(time.time())}
+    if refresh_token:
+        payload["refresh_token"] = refresh_token
+    if access_token:
+        payload["access_token"] = access_token
+    return _b2_upload(LIGHTNING_TOKEN_FILE,
+                      json.dumps(payload).encode())
+
+
+def _load_lightning_token():
+    """Return (refresh_token, access_token) from B2, ('', '') if none."""
+    try:
+        raw = _b2_download(LIGHTNING_TOKEN_FILE)
+        if not raw:
+            return "", ""
+        d = json.loads(raw.decode())
+        return (str(d.get("refresh_token") or ""),
+                str(d.get("access_token") or ""))
+    except Exception:
+        return "", ""
+
+
+def lightning_exchange(code):
+    """Exchange a 1-minute CLI approval code for tokens; save to B2.
+
+    Returns (status, body) with success/failure + HTTP status only;
+    token values never appear in the response.
+    """
+    verifier = os.environ.get("LIGHTNING_PKCE_VERIFIER", "").strip()
+    if not verifier:
+        return 503, {"ok": False, "error": "LIGHTNING_PKCE_VERIFIER not set"}
+    if not code:
+        return 400, {"ok": False, "error": "code required"}
+    form = urllib.parse.urlencode(
+        {"grant_type": "authorization_code", "code": code,
+         "code_verifier": verifier, "client_id": "lightning-cli",
+         "redirect_uri": "https://platform.lightning.ai/cli-login"}).encode()
+    req = urllib.request.Request(
+        LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            status = r.status
+            d = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return 502, {"ok": False, "step": "exchange",
+                     **_api_error_detail(e, secrets=(code, verifier))}
+    except Exception as e:
+        return 502, {"ok": False, "step": "exchange",
+                     "error": type(e).__name__}
+    refresh_token = str(d.get("refresh_token") or "")
+    access_token = str(d.get("access_token") or "")
+    if not refresh_token and not access_token:
+        return 502, {"ok": False, "step": "exchange",
+                     "http_status": status,
+                     "error": "no token in response"}
+    try:
+        saved = _save_lightning_token(refresh_token, access_token)
+    except Exception as e:
+        return 502, {"ok": False, "step": "save",
+                     "http_status": status, "error": type(e).__name__}
+    if not saved:
+        return 502, {"ok": False, "step": "save", "http_status": status,
+                     "error": "b2 save failed"}
+    return 200, {"ok": True, "http_status": status,
+                 "saved": LIGHTNING_TOKEN_FILE,
+                 "has_refresh_token": bool(refresh_token)}
+
+
 def lightning_ensure(check_only=False):
     raw_key = os.environ.get("LIGHTNING_API_KEY", "")
     key = raw_key.strip().strip(chr(34) + chr(39)).strip()
@@ -183,9 +349,6 @@ def lightning_ensure(check_only=False):
     diag = _key_diag(key, user_id)
     diag["key_had_outer_space"] = raw_key != raw_key.strip()
     attempts = []  # [{mode, step, http_status}] only, no secrets
-    if not key:
-        return 503, {"ok": False, "error": "LIGHTNING_API_KEY not set",
-                     "diag": diag, "attempts": attempts}
     # Official SDK behaviour (lightning_sdk _api/runtime/config.py):
     # LIGHTNING_API_KEY is a service-account key (lit_sa_*), exchanged at
     # POST /oidc/token with form grant_type=client_credentials and
@@ -199,8 +362,17 @@ def lightning_ensure(check_only=False):
     # user's private Studio on their free balance; the SA key cannot.
     refresh = os.environ.get("LIGHTNING_REFRESH_TOKEN", "").strip().strip(
         chr(34) + chr(39)).strip()
+    stored_access = ""
+    diag["refresh_source"] = "env" if refresh else "none"
+    if not refresh:
+        refresh, stored_access = _load_lightning_token()
+        if refresh or stored_access:
+            diag["refresh_source"] = "b2"
     diag["refresh_token_set"] = bool(refresh)
     diag["refresh_token_length"] = len(refresh)
+    if stored_access and not refresh:
+        candidates.append(("user-access", f"Bearer {stored_access}",
+                           stored_access))
     if refresh:
         form = urllib.parse.urlencode(
             {"grant_type": "refresh_token", "refresh_token": refresh,
@@ -212,9 +384,23 @@ def lightning_ensure(check_only=False):
                      "User-Agent": "hiromu-render-api/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                token = json.loads(r.read().decode()).get("access_token", "")
+                body = json.loads(r.read().decode())
+                token = body.get("access_token", "")
                 attempts.append({"mode": "user-refresh", "step": "token",
                                  "http_status": r.status})
+            new_refresh = str(body.get("refresh_token") or "")
+            if new_refresh and new_refresh != refresh:
+                # Rotation: persist the new refresh token to B2 so the
+                # next run does not reuse an invalidated one.
+                try:
+                    saved = _save_lightning_token(new_refresh, token)
+                    attempts.append({"mode": "user-refresh",
+                                     "step": "save_rotated",
+                                     "saved": bool(saved)})
+                except Exception as e:
+                    attempts.append({"mode": "user-refresh",
+                                     "step": "save_rotated",
+                                     "error": type(e).__name__})
             if token:
                 candidates.append(("user-refresh", f"Bearer {token}", token))
         except urllib.error.HTTPError as e:
@@ -224,31 +410,32 @@ def lightning_ensure(check_only=False):
         except Exception as e:
             attempts.append({"mode": "user-refresh", "step": "token",
                              "error": type(e).__name__})
-    form = urllib.parse.urlencode(
-        {"grant_type": "client_credentials", "client_secret": key}).encode()
-    req = urllib.request.Request(
-        LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded",
-                 "Accept": "application/json",
-                 "User-Agent": "hiromu-render-api/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            token = json.loads(r.read().decode()).get("access_token", "")
+    if key:
+        form = urllib.parse.urlencode(
+            {"grant_type": "client_credentials", "client_secret": key}).encode()
+        req = urllib.request.Request(
+            LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/json",
+                     "User-Agent": "hiromu-render-api/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                token = json.loads(r.read().decode()).get("access_token", "")
+                attempts.append({"mode": "sa-token", "step": "token",
+                                 "http_status": r.status})
+            if token:
+                candidates.append(("sa-token", f"Bearer {token}", token))
+        except urllib.error.HTTPError as e:
             attempts.append({"mode": "sa-token", "step": "token",
-                             "http_status": r.status})
-        if token:
-            candidates.append(("sa-token", f"Bearer {token}", token))
-    except urllib.error.HTTPError as e:
-        attempts.append({"mode": "sa-token", "step": "token",
-                         "http_status": e.code,
-                         **_api_error_detail(e, secrets=(key,))})
-    except Exception as e:
-        attempts.append({"mode": "sa-token", "step": "token",
-                         "error": type(e).__name__})
-    if user_id:
-        basic = base64.b64encode(f"{user_id}:{key}".encode()).decode()
-        candidates.append(("basic", f"Basic {basic}", key))
-    candidates.append(("bearer", f"Bearer {key}", key))
+                             "http_status": e.code,
+                             **_api_error_detail(e, secrets=(key,))})
+        except Exception as e:
+            attempts.append({"mode": "sa-token", "step": "token",
+                             "error": type(e).__name__})
+        if user_id:
+            basic = base64.b64encode(f"{user_id}:{key}".encode()).decode()
+            candidates.append(("basic", f"Basic {basic}", key))
+        candidates.append(("bearer", f"Bearer {key}", key))
     last_err = None
     for mode, auth, secret in candidates:
         step = "memberships"
@@ -347,19 +534,6 @@ def lightning_ensure(check_only=False):
     return last_err
 
 
-B2_BUCKET = "hiromu-muse-backup"
-
-
-def _b2_call(url, token, body):
-    req = urllib.request.Request(
-        url, data=json.dumps(body).encode(), method="POST",
-        headers={"Authorization": token,
-                 "Content-Type": "application/json",
-                 "User-Agent": "hiromu-render-api/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode())
-
-
 def b2_test():
     key_id = os.environ.get("B2_KEY_ID", "").strip()
     app_key = os.environ.get("B2_APP_KEY", "").strip()
@@ -447,7 +621,36 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+    def _secret_ok(self, given):
+        secret = os.environ.get("API_SHARED_SECRET", "")
+        return bool(secret) and hmac.compare_digest(given or "", secret)
+
     def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/lightning/code-form":
+            qs = urllib.parse.parse_qs(parsed.query)
+            secret = (qs.get("secret") or [""])[0]
+            if not self._secret_ok(secret):
+                return self._json(403, {"ok": False, "error": "forbidden"})
+            page = (
+                "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>Lightning code</title></head><body>"
+                "<h1>Lightning承認コード</h1>"
+                "<p>承認画面のコードを貼って送信してください（有効1分）。</p>"
+                "<form method=\"POST\" action=\"/lightning/exchange\">"
+                f"<input type=\"hidden\" name=\"secret\" value=\"{html.escape(secret, quote=True)}\">"
+                "<label>Code <input name=\"code\" autocomplete=\"off\" "
+                "autocapitalize=\"off\" spellcheck=\"false\" size=\"48\" required></label>"
+                "<button type=\"submit\">送信</button></form></body></html>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
+            return
         try:
             if self.path in ("/", "/health"):
                 body = {"ok": True, "service": "hiromu-render-api",
@@ -471,6 +674,18 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        if urllib.parse.urlparse(self.path).path == "/lightning/exchange":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                form = urllib.parse.parse_qs(
+                    self.rfile.read(length).decode(errors="replace"))
+            except Exception:
+                return self._json(400, {"ok": False, "error": "bad form"})
+            if not self._secret_ok((form.get("secret") or [""])[0]):
+                return self._json(403, {"ok": False, "error": "forbidden"})
+            code = (form.get("code") or [""])[0].strip()
+            status, body = lightning_exchange(code)
+            return self._json(status, body)
         secret = os.environ.get("API_SHARED_SECRET", "")
         if not secret or self.headers.get("X-Api-Secret") != secret:
             return self._json(401, {"ok": False, "error": "unauthorized"})
