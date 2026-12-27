@@ -342,29 +342,8 @@ def lightning_exchange(code):
                  "has_refresh_token": bool(refresh_token)}
 
 
-def _user_refresh_candidate(attempts, diag):
-    """Exchange the personal refresh token ONCE; return candidate or None.
-
-    Refresh tokens are single-use with rotation: every exchange
-    invalidates the previous token. Call this only when a start is
-    actually required, never for check_only / already-running.
-    storage=file is required (code exchange 400s without it; the
-    rotated token from a storage-less refresh exchange then failed
-    with invalid_grant on next use).
-    """
-    refresh, stored_access = _load_lightning_token()
-    diag["refresh_source"] = "b2" if (refresh or stored_access) else "none"
-    if not refresh:
-        refresh = os.environ.get("LIGHTNING_REFRESH_TOKEN", "").strip().strip(
-            chr(34) + chr(39)).strip()
-        if refresh:
-            diag["refresh_source"] = "env"
-    diag["refresh_token_set"] = bool(refresh)
-    diag["refresh_token_length"] = len(refresh)
-    if not refresh:
-        if stored_access:
-            return ("user-access", f"Bearer {stored_access}", stored_access)
-        return None
+def _exchange_refresh_token(refresh, attempts, source):
+    """One refresh exchange. Return (body, invalid_grant)."""
     form = urllib.parse.urlencode(
         {"grant_type": "refresh_token", "refresh_token": refresh,
          "client_id": "lightning-cli", "storage": "file"}).encode()
@@ -376,18 +355,61 @@ def _user_refresh_candidate(attempts, diag):
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             body = json.loads(r.read().decode())
-            token = body.get("access_token", "")
             attempts.append({"mode": "user-refresh", "step": "token",
-                             "http_status": r.status})
+                             "source": source, "http_status": r.status})
+            return body, False
     except urllib.error.HTTPError as e:
+        detail = _api_error_detail(e, secrets=(refresh,))
         attempts.append({"mode": "user-refresh", "step": "token",
-                         "http_status": e.code,
-                         **_api_error_detail(e, secrets=(refresh,))})
-        return None
+                         "source": source, **detail})
+        return None, "invalid_grant" in str(detail.get("api_message", ""))
     except Exception as e:
         attempts.append({"mode": "user-refresh", "step": "token",
-                         "error": type(e).__name__})
+                         "source": source, "error": type(e).__name__})
+        return None, False
+
+
+def _user_refresh_candidate(attempts, diag):
+    """Exchange the personal refresh token; return candidate or None.
+
+    Refresh tokens are single-use with rotation: every exchange
+    invalidates the previous token. Call this only when a start is
+    actually required, never for check_only / already-running.
+    storage=file is required. B2 (rotated) token first; if it is
+    invalid_grant (dead rotation), fall back to the env seed token
+    (a fresh re-approval lands there). Success saves rotation to B2.
+    """
+    b2_refresh, stored_access = _load_lightning_token()
+    env_refresh = os.environ.get(
+        "LIGHTNING_REFRESH_TOKEN", "").strip().strip(
+            chr(34) + chr(39)).strip()
+    sources = []
+    if b2_refresh:
+        sources.append(("b2", b2_refresh))
+    if env_refresh and env_refresh != b2_refresh:
+        sources.append(("env", env_refresh))
+    diag["refresh_source"] = sources[0][0] if sources else (
+        "b2" if stored_access else "none")
+    diag["refresh_token_set"] = bool(sources)
+    diag["refresh_token_length"] = len(sources[0][1]) if sources else 0
+    if not sources:
+        if stored_access:
+            return ("user-access", f"Bearer {stored_access}", stored_access)
         return None
+    body = None
+    for source, refresh in sources:
+        body, invalid_grant = _exchange_refresh_token(
+            refresh, attempts, source)
+        if body is not None:
+            diag["refresh_source"] = source
+            diag["refresh_token_length"] = len(refresh)
+            break
+        if not invalid_grant:
+            return None
+        # Dead token: try the next source (env seed after re-approval).
+    if body is None:
+        return None
+    token = body.get("access_token", "")
     new_refresh = str(body.get("refresh_token") or "")
     if new_refresh:
         # Rotation: persist before using, and verify by re-reading B2.
@@ -408,7 +430,6 @@ def _user_refresh_candidate(attempts, diag):
     if token:
         return ("user-refresh", f"Bearer {token}", token)
     return None
-
 
 def lightning_ensure(check_only=False):
     raw_key = os.environ.get("LIGHTNING_API_KEY", "")
