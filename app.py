@@ -194,6 +194,36 @@ def lightning_ensure(check_only=False):
     # exchange unconditionally, then fall back to legacy user-key forms
     # (Basic user_id:key, Bearer key) for diagnosis.
     candidates = []  # (mode, auth_header, secret_for_redaction)
+    # Personal CLI login (lightning login, PKCE): a refresh token for the
+    # user themselves. This is the only credential that can start the
+    # user's private Studio on their free balance; the SA key cannot.
+    refresh = os.environ.get("LIGHTNING_REFRESH_TOKEN", "").strip().strip(
+        chr(34) + chr(39)).strip()
+    diag["refresh_token_set"] = bool(refresh)
+    diag["refresh_token_length"] = len(refresh)
+    if refresh:
+        form = urllib.parse.urlencode(
+            {"grant_type": "refresh_token", "refresh_token": refresh,
+             "client_id": "lightning-cli"}).encode()
+        req = urllib.request.Request(
+            LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/json",
+                     "User-Agent": "hiromu-render-api/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                token = json.loads(r.read().decode()).get("access_token", "")
+                attempts.append({"mode": "user-refresh", "step": "token",
+                                 "http_status": r.status})
+            if token:
+                candidates.append(("user-refresh", f"Bearer {token}", token))
+        except urllib.error.HTTPError as e:
+            attempts.append({"mode": "user-refresh", "step": "token",
+                             "http_status": e.code,
+                             **_api_error_detail(e, secrets=(refresh,))})
+        except Exception as e:
+            attempts.append({"mode": "user-refresh", "step": "token",
+                             "error": type(e).__name__})
     form = urllib.parse.urlencode(
         {"grant_type": "client_credentials", "client_secret": key}).encode()
     req = urllib.request.Request(
