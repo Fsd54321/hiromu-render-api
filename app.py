@@ -305,7 +305,7 @@ def lightning_exchange(code):
     if not code:
         return 400, {"ok": False, "error": "code required"}
     form = urllib.parse.urlencode(
-        {"grant_type": "authorization_code", "code": code,
+        {"grant_type": "authorization_code", "code": code, "storage": "file",
          "code_verifier": verifier, "client_id": "lightning-cli",
          "redirect_uri": "https://platform.lightning.ai/cli-login"}).encode()
     req = urllib.request.Request(
@@ -342,26 +342,16 @@ def lightning_exchange(code):
                  "has_refresh_token": bool(refresh_token)}
 
 
-def lightning_ensure(check_only=False):
-    raw_key = os.environ.get("LIGHTNING_API_KEY", "")
-    key = raw_key.strip().strip(chr(34) + chr(39)).strip()
-    user_id = os.environ.get("LIGHTNING_USER_ID", "").strip()
-    diag = _key_diag(key, user_id)
-    diag["key_had_outer_space"] = raw_key != raw_key.strip()
-    attempts = []  # [{mode, step, http_status}] only, no secrets
-    # Official SDK behaviour (lightning_sdk _api/runtime/config.py):
-    # LIGHTNING_API_KEY is a service-account key (lit_sa_*), exchanged at
-    # POST /oidc/token with form grant_type=client_credentials and
-    # client_secret=<key>, no client_id; the returned access_token is
-    # sent as Bearer. The SDK tries this for any key value, so do the
-    # exchange unconditionally, then fall back to legacy user-key forms
-    # (Basic user_id:key, Bearer key) for diagnosis.
-    candidates = []  # (mode, auth_header, secret_for_redaction)
-    # Personal CLI login (lightning login, PKCE): a refresh token for the
-    # user themselves. This is the only credential that can start the
-    # user's private Studio on their free balance; the SA key cannot.
-    # B2 holds the latest rotated token; the env value goes stale after
-    # the first rotation, so prefer B2 and use env only as a seed.
+def _user_refresh_candidate(attempts, diag):
+    """Exchange the personal refresh token ONCE; return candidate or None.
+
+    Refresh tokens are single-use with rotation: every exchange
+    invalidates the previous token. Call this only when a start is
+    actually required, never for check_only / already-running.
+    storage=file is required (code exchange 400s without it; the
+    rotated token from a storage-less refresh exchange then failed
+    with invalid_grant on next use).
+    """
     refresh, stored_access = _load_lightning_token()
     diag["refresh_source"] = "b2" if (refresh or stored_access) else "none"
     if not refresh:
@@ -371,46 +361,67 @@ def lightning_ensure(check_only=False):
             diag["refresh_source"] = "env"
     diag["refresh_token_set"] = bool(refresh)
     diag["refresh_token_length"] = len(refresh)
-    if stored_access and not refresh:
-        candidates.append(("user-access", f"Bearer {stored_access}",
-                           stored_access))
-    if refresh:
-        form = urllib.parse.urlencode(
-            {"grant_type": "refresh_token", "refresh_token": refresh,
-             "client_id": "lightning-cli"}).encode()
-        req = urllib.request.Request(
-            LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
-            headers={"Content-Type": "application/x-www-form-urlencoded",
-                     "Accept": "application/json",
-                     "User-Agent": "hiromu-render-api/1.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                body = json.loads(r.read().decode())
-                token = body.get("access_token", "")
-                attempts.append({"mode": "user-refresh", "step": "token",
-                                 "http_status": r.status})
-            new_refresh = str(body.get("refresh_token") or "")
-            if new_refresh and new_refresh != refresh:
-                # Rotation: persist the new refresh token to B2 so the
-                # next run does not reuse an invalidated one.
-                try:
-                    saved = _save_lightning_token(new_refresh, token)
-                    attempts.append({"mode": "user-refresh",
-                                     "step": "save_rotated",
-                                     "saved": bool(saved)})
-                except Exception as e:
-                    attempts.append({"mode": "user-refresh",
-                                     "step": "save_rotated",
-                                     "error": type(e).__name__})
-            if token:
-                candidates.append(("user-refresh", f"Bearer {token}", token))
-        except urllib.error.HTTPError as e:
+    if not refresh:
+        if stored_access:
+            return ("user-access", f"Bearer {stored_access}", stored_access)
+        return None
+    form = urllib.parse.urlencode(
+        {"grant_type": "refresh_token", "refresh_token": refresh,
+         "client_id": "lightning-cli", "storage": "file"}).encode()
+    req = urllib.request.Request(
+        LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = json.loads(r.read().decode())
+            token = body.get("access_token", "")
             attempts.append({"mode": "user-refresh", "step": "token",
-                             "http_status": e.code,
-                             **_api_error_detail(e, secrets=(refresh,))})
-        except Exception as e:
-            attempts.append({"mode": "user-refresh", "step": "token",
-                             "error": type(e).__name__})
+                             "http_status": r.status})
+    except urllib.error.HTTPError as e:
+        attempts.append({"mode": "user-refresh", "step": "token",
+                         "http_status": e.code,
+                         **_api_error_detail(e, secrets=(refresh,))})
+        return None
+    except Exception as e:
+        attempts.append({"mode": "user-refresh", "step": "token",
+                         "error": type(e).__name__})
+        return None
+    new_refresh = str(body.get("refresh_token") or "")
+    if new_refresh:
+        # Rotation: persist before using, and verify by re-reading B2.
+        saved = False
+        for _ in range(2):
+            try:
+                if _save_lightning_token(new_refresh, token):
+                    back, _acc = _load_lightning_token()
+                    saved = (back == new_refresh)
+                    if saved:
+                        break
+            except Exception:
+                saved = False
+        attempts.append({"mode": "user-refresh", "step": "save_rotated",
+                         "saved": saved})
+        if not saved:
+            diag["rotation_save_failed"] = True
+    if token:
+        return ("user-refresh", f"Bearer {token}", token)
+    return None
+
+
+def lightning_ensure(check_only=False):
+    raw_key = os.environ.get("LIGHTNING_API_KEY", "")
+    key = raw_key.strip().strip(chr(34) + chr(39)).strip()
+    user_id = os.environ.get("LIGHTNING_USER_ID", "").strip()
+    diag = _key_diag(key, user_id)
+    diag["key_had_outer_space"] = raw_key != raw_key.strip()
+    attempts = []
+    # SA key first: it can read state. The personal refresh token is
+    # single-use/rotating, so exchange it ONLY when a start is needed
+    # and SA cannot do it (private Studio 403). check_only and
+    # already-running must never consume it.
+    candidates = []
     if key:
         form = urllib.parse.urlencode(
             {"grant_type": "client_credentials", "client_secret": key}).encode()
@@ -437,8 +448,17 @@ def lightning_ensure(check_only=False):
             basic = base64.b64encode(f"{user_id}:{key}".encode()).decode()
             candidates.append(("basic", f"Basic {basic}", key))
         candidates.append(("bearer", f"Bearer {key}", key))
+    user_tried = False
+    if not candidates and not check_only:
+        user_tried = True
+        cand = _user_refresh_candidate(attempts, diag)
+        if cand:
+            candidates.append(cand)
     last_err = None
-    for mode, auth, secret in candidates:
+    idx = 0
+    while idx < len(candidates):
+        mode, auth, secret = candidates[idx]
+        idx += 1
         step = "memberships"
         try:
             try:
@@ -508,8 +528,19 @@ def lightning_ensure(check_only=False):
                                  "http_status": e.code})
                 if e.code != 403:
                     raise
-                # hiromu-studio is the user's private Studio; the service
-                # account cannot start it. Fall back to an SA-owned Studio.
+                if mode != "user-refresh" and not user_tried:
+                    # Private Studio: only the user's own token can
+                    # start it. Exchange refresh now (start required).
+                    user_tried = True
+                    cand = _user_refresh_candidate(attempts, diag)
+                    if cand:
+                        # user token next; drop legacy SA fallbacks
+                        candidates = candidates[:idx] + [cand]
+                        continue
+                    return 502, {"ok": False, "step": "token",
+                                 "auth_mode": "user-refresh",
+                                 "error": "refresh exchange failed",
+                                 "diag": diag, "attempts": attempts}
                 return _ensure_sa_studio(auth, project_id, mode, diag,
                                          attempts, secrets=(key, secret))
             result["action"] = "started"
@@ -533,7 +564,6 @@ def lightning_ensure(check_only=False):
                      "error": "no auth candidate succeeded",
                      "diag": diag, "attempts": attempts}
     return last_err
-
 
 def b2_test():
     key_id = os.environ.get("B2_KEY_ID", "").strip()
