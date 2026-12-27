@@ -56,50 +56,82 @@ def _api_error_detail(e, secrets=()):
     return detail
 
 
+def _key_diag(key, user_id):
+    """Shape-only diagnostics: category + length, never the value."""
+    def cat(v):
+        if not v:
+            return "empty"
+        if v.startswith("lit_sa_"):
+            return "lit_sa"
+        if v.startswith("lit_"):
+            return "lit_other"
+        parts = v.split("-")
+        if len(parts) == 5 and all(len(x) in (8, 4, 4, 4, 12) for x in parts):
+            return "uuid_like"
+        return "other"
+    return {"key_category": cat(key), "key_length": len(key),
+            "key_has_space": any(c.isspace() for c in key),
+            "key_has_quote": bool(key) and key[0] in (chr(34), chr(39)),
+            "user_id_category": cat(user_id), "user_id_length": len(user_id)}
+
+
 def lightning_ensure(check_only=False):
-    key = os.environ.get("LIGHTNING_API_KEY", "").strip()
+    raw_key = os.environ.get("LIGHTNING_API_KEY", "")
+    key = raw_key.strip().strip(chr(34) + chr(39)).strip()
+    user_id = os.environ.get("LIGHTNING_USER_ID", "").strip()
+    diag = _key_diag(key, user_id)
+    diag["key_had_outer_space"] = raw_key != raw_key.strip()
+    attempts = []  # [{mode, step, http_status}] only, no secrets
     if not key:
-        return 503, {"ok": False, "error": "LIGHTNING_API_KEY not set"}
-    # Auth candidates, tried in order on 401/403 at memberships:
-    # 1. service-account key (lit_sa_*) exchanged via OIDC for Bearer
-    # 2. user key Basic user_id:key (USER_ID must be the UUID from
-    #    Global Settings > Keys > Login via CLI, not the username)
-    # 3. user key as Bearer alone
+        return 503, {"ok": False, "error": "LIGHTNING_API_KEY not set",
+                     "diag": diag, "attempts": attempts}
+    # Official SDK behaviour (lightning_sdk _api/runtime/config.py):
+    # LIGHTNING_API_KEY is a service-account key (lit_sa_*), exchanged at
+    # POST /oidc/token with form grant_type=client_credentials and
+    # client_secret=<key>, no client_id; the returned access_token is
+    # sent as Bearer. The SDK tries this for any key value, so do the
+    # exchange unconditionally, then fall back to legacy user-key forms
+    # (Basic user_id:key, Bearer key) for diagnosis.
     candidates = []  # (mode, auth_header, secret_for_redaction)
-    if key.startswith("lit_sa_"):
-        form = urllib.parse.urlencode(
-            {"grant_type": "client_credentials", "client_secret": key}).encode()
-        req = urllib.request.Request(
-            LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
-            headers={"Content-Type": "application/x-www-form-urlencoded",
-                     "Accept": "application/json",
-                     "User-Agent": "hiromu-render-api/1.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                token = json.loads(r.read().decode()).get("access_token", "")
-        except urllib.error.HTTPError as e:
-            return 502, {"ok": False, "step": "token",
-                         "error": f"lightning token http {e.code}",
-                         **_api_error_detail(e, secrets=(key,))}
-        if not token:
-            return 502, {"ok": False, "step": "token",
-                         "error": "lightning token missing"}
-        candidates.append(("sa-token", f"Bearer {token}", token))
-    else:
-        user_id = os.environ.get("LIGHTNING_USER_ID", "").strip()
-        if user_id:
-            basic = base64.b64encode(f"{user_id}:{key}".encode()).decode()
-            candidates.append(("basic", f"Basic {basic}", key))
-        candidates.append(("bearer", f"Bearer {key}", key))
+    form = urllib.parse.urlencode(
+        {"grant_type": "client_credentials", "client_secret": key}).encode()
+    req = urllib.request.Request(
+        LIGHTNING_BASE + "/oidc/token", data=form, method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json",
+                 "User-Agent": "hiromu-render-api/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            token = json.loads(r.read().decode()).get("access_token", "")
+            attempts.append({"mode": "sa-token", "step": "token",
+                             "http_status": r.status})
+        if token:
+            candidates.append(("sa-token", f"Bearer {token}", token))
+    except urllib.error.HTTPError as e:
+        attempts.append({"mode": "sa-token", "step": "token",
+                         "http_status": e.code,
+                         **_api_error_detail(e, secrets=(key,))})
+    except Exception as e:
+        attempts.append({"mode": "sa-token", "step": "token",
+                         "error": type(e).__name__})
+    if user_id:
+        basic = base64.b64encode(f"{user_id}:{key}".encode()).decode()
+        candidates.append(("basic", f"Basic {basic}", key))
+    candidates.append(("bearer", f"Bearer {key}", key))
     last_err = None
     for mode, auth, secret in candidates:
         step = "memberships"
         try:
             try:
                 memberships = _lightning_call(auth, "GET", "/v1/memberships")
-            except urllib.error.HTTPError:
+                attempts.append({"mode": mode, "step": step, "http_status": 200})
+            except urllib.error.HTTPError as e1:
+                attempts.append({"mode": mode, "step": step,
+                                 "http_status": e1.code})
                 memberships = _lightning_call(
                     auth, "GET", "/v1/memberships?filter_by_user_id=true")
+                attempts.append({"mode": mode, "step": "memberships_filtered",
+                                 "http_status": 200})
             project_id = None
             teamspace_role = None
             for m in memberships.get("memberships", []):
@@ -113,7 +145,8 @@ def lightning_ensure(check_only=False):
                 names = [m.get("name") for m in memberships.get("memberships", [])]
                 return 502, {"ok": False, "step": step, "auth_mode": mode,
                              "error": "teamspace not found",
-                             "membership_names": names[:20]}
+                             "membership_names": names[:20],
+                             "diag": diag, "attempts": attempts}
             step = "list_studio"
             q = urllib.parse.urlencode({"name": LIGHTNING_STUDIO})
             listing = _lightning_call(
@@ -125,7 +158,8 @@ def lightning_ensure(check_only=False):
                     break
             if not studio:
                 return 502, {"ok": False, "step": step, "auth_mode": mode,
-                             "error": "studio not found"}
+                             "error": "studio not found",
+                             "diag": diag, "attempts": attempts}
             phase = (_dig(studio, "code_status", "in_use", "phase")
                      or _dig(studio, "codeStatus", "inUse", "phase") or "")
             machine = (_dig(studio, "code_status", "in_use", "compute_config", "name")
@@ -135,7 +169,8 @@ def lightning_ensure(check_only=False):
                       "auth_mode": mode,
                       "teamspace_role": teamspace_role,
                       "has_code_status": bool(studio.get("code_status")
-                                              or studio.get("codeStatus"))}
+                                              or studio.get("codeStatus")),
+                      "diag": diag, "attempts": attempts}
             if phase in ("CLOUD_SPACE_INSTANCE_STATE_RUNNING",
                          "CLOUD_SPACE_INSTANCE_STATE_PENDING",
                          "CLOUD_SPACE_INSTANCE_STATE_IMAGE_BUILDING",
@@ -155,15 +190,22 @@ def lightning_ensure(check_only=False):
             result["machine"] = LIGHTNING_MACHINE
             return 200, result
         except urllib.error.HTTPError as e:
+            attempts.append({"mode": mode, "step": step, "http_status": e.code})
             last_err = (502, {"ok": False, "step": step, "auth_mode": mode,
                               "error": f"lightning api http {e.code}",
-                              **_api_error_detail(e, secrets=(key, secret))})
+                              **_api_error_detail(e, secrets=(key, secret)),
+                              "diag": diag, "attempts": attempts})
             if e.code in (401, 403) and step == "memberships":
                 continue
             return last_err
         except Exception as e:
             return 502, {"ok": False, "step": step, "auth_mode": mode,
-                         "error": str(e)[:200]}
+                         "error": str(e)[:200],
+                         "diag": diag, "attempts": attempts}
+    if last_err is None:
+        return 502, {"ok": False, "step": "token",
+                     "error": "no auth candidate succeeded",
+                     "diag": diag, "attempts": attempts}
     return last_err
 
 
